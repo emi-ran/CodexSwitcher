@@ -10,12 +10,7 @@ pub fn clean_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_owned()
 }
 
-pub async fn fetch_database(
-    client: &reqwest::Client,
-    url: &str,
-    password: &str,
-) -> Result<Value, String> {
-    let base = clean_url(url);
+async fn login(client: &reqwest::Client, base: &str, password: &str) -> Result<String, String> {
     if !(base.starts_with("https://") || base.starts_with("http://")) {
         return Err("9Router URL is invalid".into());
     }
@@ -25,7 +20,7 @@ pub async fn fetch_database(
     let login = client
         .post(format!("{base}/api/auth/login"))
         .header(USER_AGENT, AGENT)
-        .header(ORIGIN, &base)
+        .header(ORIGIN, base)
         .header(REFERER, format!("{base}/login"))
         .json(&json!({"password": password, "rememberMe": false}))
         .send()
@@ -49,13 +44,23 @@ pub async fn fetch_database(
     if let Some(error) = login_data["error"].as_str() {
         return Err(format!("9Router login failed: {error}"));
     }
+    Ok(cookies.join("; "))
+}
+
+pub async fn fetch_database(
+    client: &reqwest::Client,
+    url: &str,
+    password: &str,
+) -> Result<Value, String> {
+    let base = clean_url(url);
+    let cookies = login(client, &base, password).await?;
     let response = client
         .get(format!("{base}/api/settings/database"))
         .header(USER_AGENT, AGENT)
         .header(ACCEPT, "*/*")
         .header(ORIGIN, &base)
         .header(REFERER, format!("{base}/dashboard/profile"))
-        .header(COOKIE, cookies.join("; "))
+        .header(COOKIE, cookies)
         .header("x-9r-password", password)
         .send()
         .await
@@ -73,7 +78,60 @@ pub async fn fetch_database(
     if let Some(error) = database["error"].as_str() {
         return Err(format!("9Router database error: {error}"));
     }
+    if !database["providerConnections"].is_array() {
+        return Err("Invalid 9Router database: missing connection list".into());
+    }
     Ok(database)
+}
+
+pub async fn reset_credits(url: &str, password: &str, id: &str) -> Result<Value, String> {
+    let fail = || "9Router reset request failed".to_string();
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|_| fail())?;
+    let base = clean_url(url);
+    let mut endpoint = reqwest::Url::parse(&base).map_err(|_| fail())?;
+    if matches!(id, "" | "." | "..") || endpoint.query().is_some() || endpoint.fragment().is_some()
+    {
+        return Err(fail());
+    }
+    let cookies = login(&client, &base, password).await.map_err(|_| fail())?;
+    endpoint
+        .path_segments_mut()
+        .map_err(|_| fail())?
+        .pop_if_empty()
+        .extend(["api", "usage", id, "codex-reset-credits"]);
+    let response = match client
+        .post(endpoint)
+        .header(USER_AGENT, AGENT)
+        .header(ORIGIN, &base)
+        .header(REFERER, format!("{base}/dashboard/quota"))
+        .header(COOKIE, cookies)
+        .header("x-9r-password", password)
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(_) => return Ok(json!({"success": false, "code": "unknown", "windowsReset": 0})),
+    };
+    let status = response.status();
+    let body: Value = response.json().await.unwrap_or(Value::Null);
+    let windows = body["windows_reset"].as_u64().unwrap_or(0);
+    let code = body["code"].as_str().unwrap_or("");
+    let success = status.is_success() && body["reset"] == true && (code == "reset" || windows > 0);
+    let code = if success {
+        "reset"
+    } else if code == "no_credit" {
+        "no_credit"
+    } else if code == "nothing_to_reset" {
+        "nothing_to_reset"
+    } else {
+        "unknown"
+    };
+    Ok(json!({"success": success, "code": code, "windowsReset": windows}))
 }
 
 fn claim(token: &str) -> Option<Value> {

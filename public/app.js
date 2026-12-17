@@ -10,6 +10,7 @@ let appState = {
   routerConfig: { url: '', hasPassword: false },
   accounts: [],
   isSyncing: false,
+  syncFailed: false,
   isSwitching: false
 };
 
@@ -63,6 +64,13 @@ const settingsRestartCli = document.getElementById('settingsRestartCli');
 const togglePasswordBtn = document.getElementById('togglePasswordBtn');
 const closeSettingsModalBtn = document.getElementById('closeSettingsModalBtn');
 
+const resetModal = document.getElementById('resetModal');
+const resetMessage = document.getElementById('resetMessage');
+const resetCancel = document.getElementById('resetCancel');
+const resetConfirm = document.getElementById('resetConfirm');
+let resetTarget = null;
+let resetPending = false;
+let synced = false;
 const switchModal = document.getElementById('switchModal');
 const switchTargetLabel = document.getElementById('switchTargetLabel');
 const switchStepsList = document.getElementById('switchStepsList');
@@ -113,6 +121,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
 let pollInterval = null;
 let processPollInFlight = false;
+let switchCloseTimer;
 
 function startPolling() {
   if (pollInterval || document.hidden) return;
@@ -190,8 +199,11 @@ function setupEventListeners() {
 
   switchModalCloseBtn.addEventListener('click', () => closeModal(switchModal));
 
+  resetCancel.addEventListener('click', () => closeModal(resetModal));
+  resetConfirm.addEventListener('click', confirmReset);
+
   // Backdrop click closes a dialog; the switch dialog stays open while a switch runs
-  [settingsModal, switchModal].forEach((modal) => {
+  [settingsModal, switchModal, resetModal].forEach((modal) => {
     modal.addEventListener('click', (e) => {
       if (e.target !== modal) return;
       if (modal === switchModal && appState.isSwitching) return;
@@ -206,7 +218,9 @@ function setupEventListeners() {
       return;
     }
     if (e.key === 'Escape') {
-      if (settingsModal.classList.contains('open')) {
+      if (resetModal.classList.contains('open')) {
+        closeModal(resetModal);
+      } else if (settingsModal.classList.contains('open')) {
         closeModal(settingsModal);
       } else if (!appState.isSwitching) {
         closeModal(switchModal);
@@ -256,13 +270,11 @@ async function pollProcessStatus() {
     if (data.success) {
       appState.codexStatus = data.codexStatus;
       appState.cliStatus = data.cliStatus || appState.cliStatus;
-      if (data.activeAccount) {
-        appState.activeAccount = data.activeAccount;
-        updateSpotlightUI();
-      }
+      appState.activeAccount = data.activeAccount;
+      updateSpotlightUI();
       // The active account can change outside the app: refresh the list only when the active set differs.
-      if (Array.isArray(data.accounts) && data.accounts.length > 0 &&
-          activeSignature(data.accounts) !== activeSignature(appState.accounts)) {
+      if (Array.isArray(data.accounts) && (data.accounts.length !== appState.accounts.length ||
+          activeSignature(data.accounts) !== activeSignature(appState.accounts))) {
         appState.accounts = data.accounts;
         renderAccounts(filterAccounts(searchInput.value));
       }
@@ -278,6 +290,7 @@ async function pollProcessStatus() {
 
 async function triggerSync(explicitPassword = null) {
   if (appState.isSyncing) return;
+  synced = false;
   appState.isSyncing = true;
 
   syncBtn.classList.add('loading');
@@ -314,6 +327,8 @@ async function triggerSync(explicitPassword = null) {
       throw new Error(data.error || 'Sync failed.');
     }
 
+    synced = true;
+    appState.syncFailed = false;
     appState.accounts = data.accounts || [];
     appState.activeAccount = data.activeAccount;
 
@@ -322,9 +337,14 @@ async function triggerSync(explicitPassword = null) {
     updateSpotlightUI();
     updateRouterStatusUI(true);
 
-    log(t('syncSuccessLog', appState.accounts.length));
-    showToast(t('syncSuccessLog', appState.accounts.length), 'success');
+    const failed = appState.accounts.filter(account => account.usage?.error).length;
+    const message = failed ? t('syncPartial', failed, appState.accounts.length) : t('syncSuccessLog', appState.accounts.length);
+    log(message);
+    showToast(message, failed ? 'error' : 'success');
   } catch (err) {
+    appState.syncFailed = true;
+    renderAccounts(filterAccounts(searchInput.value));
+    updateSpotlightUI();
     console.error('Sync failed:', err);
     showToast(`Sync Error: ${err.message}`, 'error');
     log(`Sync Error: ${err.message}`);
@@ -336,8 +356,52 @@ async function triggerSync(explicitPassword = null) {
   }
 }
 
+function openReset(account) {
+  if (!synced || appState.isSyncing || !account.id || account.usage?.error || !account.usage?.resetCredits) {
+    showToast(t('resetSync'), 'info');
+    return;
+  }
+  resetTarget = account;
+  document.getElementById('resetAccount').textContent = [account.email, account.plan, account.accountId || account.id].filter(Boolean).join(' · ');
+  resetMessage.textContent = t('resetPrompt', account.usage.resetCredits);
+  resetCancel.textContent = t('cancelBtn');
+  resetConfirm.style.display = '';
+  openModal(resetModal, resetCancel);
+}
+
+async function confirmReset() {
+  if (!resetTarget || resetPending) return;
+  const account = resetTarget;
+  resetTarget = null;
+  resetPending = true;
+  resetConfirm.disabled = resetCancel.disabled = true;
+  resetMessage.textContent = t('resetPending');
+  resetModal.querySelector('.modal-box').focus();
+  let outcome = 'resetUnknown';
+  try {
+    const res = await apiFetch('/api/reset-credits', {
+      method: 'POST', body: JSON.stringify({ accountId: account.id })
+    });
+    const data = await res.json();
+    if (data.success) outcome = 'resetDone';
+    else if (data.code === 'nothing_to_reset') outcome = 'resetNothing';
+    else if (data.code === 'no_credit') outcome = 'resetEmpty';
+  } catch {
+    // The server may already have consumed a credit. Never repeat this POST.
+  } finally {
+    resetPending = false;
+    resetMessage.textContent = t(outcome);
+    resetConfirm.style.display = 'none';
+    resetConfirm.disabled = resetCancel.disabled = false;
+    resetCancel.textContent = t('closeBtn');
+    resetCancel.focus();
+  }
+  await triggerSync();
+}
+
 async function handleSwitch(account) {
   if (appState.isSwitching) return;
+  clearTimeout(switchCloseTimer);
   appState.isSwitching = true;
   const cliRunningBefore = appState.cliStatus?.running || 0;
   // The daemon restart waits for running Codex responses, so the wait is shown up front.
@@ -366,7 +430,10 @@ async function handleSwitch(account) {
     const wasRunning = data.switchResult ? data.switchResult.wasRunning : false;
     updateSwitchStep(1, 'done', t('step1Done', wasRunning));
     updateSwitchStep(2, 'done', t('step2Done'));
-    updateSwitchStep(3, 'done', appState.routerConfig.launchDesktopAfterSwitch === false ? t('step3Skipped') : (data.switchResult?.launched === false ? t('step3Manual') : t('step3Done')));
+    const launchStep = appState.codexStatus?.installed === false ? 'desktopMissing'
+      : appState.routerConfig.launchDesktopAfterSwitch === false ? 'step3Skipped'
+      : data.switchResult?.launched === false ? 'step3Manual' : 'step3Done';
+    updateSwitchStep(3, 'done', t(launchStep));
 
     const cli = data.switchResult?.cli || {};
     const cliRestarted = cli.restarted || 0;
@@ -410,7 +477,7 @@ async function handleSwitch(account) {
 
     // Keep the modal open when a CLI session needs attention.
     if (cliFailed === 0 && cliSkipped === 0) {
-      setTimeout(() => closeModal(switchModal), 1800);
+      switchCloseTimer = setTimeout(() => closeModal(switchModal), 1800);
     }
 
   } catch (err) {
@@ -563,14 +630,16 @@ function updateSpotlightUI() {
   spotlightAccountId.dataset.tooltip = acc.accountId || '';
   spotlightAccountId.tabIndex = acc.accountId ? 0 : -1;
 
-  if (acc.lastRefresh) {
+  if (appState.syncFailed || acc.usage?.error) {
+    spotlightLastRefresh.textContent = t('quotaStale');
+  } else if (acc.lastRefresh) {
     spotlightLastRefresh.textContent = `${t('updatedAt', new Date(acc.lastRefresh).toLocaleTimeString())}`;
   } else {
     spotlightLastRefresh.textContent = '~/.codex/auth.json';
   }
 
   // Render 5h and Weekly Limits for Active Account (Remaining / Kalan)
-  if (acc.usage && !acc.usage.error && acc.usage.primary && activeLimitsGrid) {
+  if (!appState.syncFailed && acc.usage && !acc.usage.error && acc.usage.primary && activeLimitsGrid) {
     activeLimitsGrid.style.display = 'grid';
 
     const rem5 = getRemainingQuota(acc.usage.primary);
@@ -605,8 +674,30 @@ function updateSpotlightUI() {
   }
 }
 
+function savedQuotaHtml(saved) {
+  const date = new Date(saved.fetchedAt || NaN);
+  const stamp = Number.isFinite(date.getTime())
+    ? date.toLocaleString(currentLang, { dateStyle: 'short', timeStyle: 'short' })
+    : t('timeUnknown');
+  const remaining = quota => {
+    const value = getRemainingQuota(quota);
+    return value === null ? '—' : formatPercent(value);
+  };
+  const label = t('savedQuota', remaining(saved.primary), remaining(saved.secondary));
+  return `<div class="saved-quota">${escapeHtml(label)}<br>${escapeHtml(stamp)}</div>`;
+}
+
 function updateCodexProcessUI() {
   const isRunning = appState.codexStatus && appState.codexStatus.running;
+  const missing = appState.codexStatus?.installed === false;
+  restartCodexBtn.style.display = missing ? 'none' : '';
+  document.getElementById('labelLaunchDesktop').style.display = missing ? 'none' : '';
+  toggleCodexProcessBtn.style.display = missing && !isRunning ? 'none' : '';
+  if (missing && !isRunning) {
+    processDot.className = 'indicator-dot stopped';
+    processText.textContent = t('notInstalled');
+    return;
+  }
   if (isRunning) {
     processDot.className = 'indicator-dot running';
     processText.textContent = t('runningBadge');
@@ -692,11 +783,12 @@ function renderAccounts(accounts) {
     let quotaHtml = '';
     let creditsHtml = '';
     if (acc.usage) {
-      if (acc.usage.error) {
+      if (acc.usage.error || appState.syncFailed) {
         const expired = /\b401\b/.test(acc.usage.error);
-        const errorLabel = t(expired ? 'sessionExpired' : 'usageUnavailable');
-        const errorDetail = expired ? t('sessionExpiredHelp') : String(acc.usage.error);
-        quotaHtml = `<div class="quota-span"><span class="row-error-badge" tabindex="0" data-tooltip="${escapeHtml(errorLabel)}" data-tooltip-detail="${escapeHtml(errorDetail)}">${escapeHtml(errorLabel)}</span></div>`;
+        const saved = acc.usage.error ? acc.usage.lastGood : acc.usage;
+        const errorLabel = t(expired ? 'sessionExpired' : saved ? 'quotaStale' : 'usageUnavailable');
+        const errorDetail = expired ? t('sessionExpiredHelp') : String(acc.usage.error || t('quotaStale'));
+        quotaHtml = `<div class="quota-span"><span class="row-error-badge" tabindex="0" data-tooltip="${escapeHtml(errorLabel)}" data-tooltip-detail="${escapeHtml(errorDetail)}">${escapeHtml(errorLabel)}</span>${saved ? savedQuotaHtml(saved) : ''}</div>`;
       } else if (acc.usage.primary) {
         const rem5 = getRemainingQuota(acc.usage.primary);
         const remW = getRemainingQuota(acc.usage.secondary);
@@ -716,7 +808,7 @@ function renderAccounts(accounts) {
         const resetCellW = acc.usage.secondary ? quotaResetHtml(tW, resetW) : quotaResetHtml(null, resetW);
 
         if (typeof acc.usage.resetCredits === 'number' && acc.usage.resetCredits > 0) {
-          creditsHtml = `<span class="credits-pill" tabindex="0" data-tooltip="${escapeHtml(`${t('resetCredits')}: ${acc.usage.resetCredits}`)}" data-tooltip-detail="${escapeHtml(t('resetCreditsHelp'))}"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg><span>${acc.usage.resetCredits}</span></span>`;
+          creditsHtml = `<button type="button" class="credits-pill" aria-label="${escapeHtml(t('resetTitle') + ' · ' + acc.email)}" data-tooltip="${escapeHtml(`${t('resetCredits')}: ${acc.usage.resetCredits}`)}" data-tooltip-detail="${escapeHtml(t('resetCreditsHelp'))}"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg><span>${escapeHtml(t('resetAction'))} · ${acc.usage.resetCredits}</span></button>`;
         }
 
         quotaHtml = `
@@ -770,6 +862,7 @@ function renderAccounts(accounts) {
       </div>
     `;
 
+    row.querySelector('.credits-pill')?.addEventListener('click', () => openReset(acc));
     const switchBtn = row.querySelector('.btn-switch-action');
     if (switchBtn) {
       switchBtn.addEventListener('click', () => {
@@ -879,6 +972,10 @@ function openModal(modal, focusTarget) {
 }
 
 function closeModal(modal) {
+  if (modal === resetModal) {
+    if (resetPending) return;
+    resetTarget = null;
+  }
   if (!modal.classList.contains('open')) return;
   const active = document.activeElement;
   const focusWasInside = !active || active === document.body || modal.contains(active);
@@ -888,7 +985,7 @@ function closeModal(modal) {
   if (!focusWasInside) return;
   if (opener && opener.isConnected) {
     opener.focus({ preventScroll: true });
-  } else if (modal === switchModal) {
+  } else if (modal === switchModal || modal === resetModal) {
     // The opener row was re-rendered (account switched), so focus the search field instead.
     searchInput.focus({ preventScroll: true });
   } else {
@@ -897,7 +994,7 @@ function closeModal(modal) {
 }
 
 function currentDialog() {
-  return [settingsModal, switchModal].find(modal => modal.classList.contains('open')) || null;
+  return [settingsModal, switchModal, resetModal].find(modal => modal.classList.contains('open')) || null;
 }
 
 function trapDialogFocus(event) {

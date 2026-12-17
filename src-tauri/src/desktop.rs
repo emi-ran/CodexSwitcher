@@ -1,4 +1,5 @@
 use serde_json::{json, Value};
+#[cfg(not(windows))]
 use std::process::Command;
 #[cfg(not(windows))]
 use sysinfo::Signal;
@@ -31,7 +32,33 @@ pub fn status() -> Value {
             }
         })
         .collect();
-    json!({"running": !processes.is_empty(), "processes": processes})
+    json!({"running": !processes.is_empty(), "processes": processes, "installed": installed()})
+}
+
+#[cfg(not(windows))]
+fn installed() -> bool {
+    true
+}
+
+#[cfg(windows)]
+fn installed() -> bool {
+    use windows::core::w;
+    use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+    use windows::Win32::Storage::Packaging::Appx::GetPackagesByPackageFamily;
+
+    // A size query needs a buffer only when this user has a registered package.
+    let mut count = 0;
+    let mut length = 0;
+    let result = unsafe {
+        GetPackagesByPackageFamily(
+            w!("OpenAI.Codex_2p2nqsd0c76g0"),
+            &mut count,
+            None,
+            &mut length,
+            None,
+        )
+    };
+    result == ERROR_INSUFFICIENT_BUFFER && count > 0
 }
 
 pub fn stop() -> Result<Value, String> {
@@ -91,13 +118,50 @@ where
     Err("ChatGPT desktop app did not exit; auth.json was not changed".into())
 }
 
+#[cfg(windows)]
 pub fn start() -> Result<Value, String> {
-    #[cfg(windows)]
-    let mut command = {
-        let mut value = Command::new("explorer.exe");
-        value.arg("shell:AppsFolder\\OpenAI.Codex_2p2nqsd0c76g0!App");
-        value
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED,
     };
+    use windows::Win32::UI::Shell::{
+        ApplicationActivationManager, IApplicationActivationManager, AO_NONE,
+    };
+
+    if !installed() {
+        return Err("ChatGPT desktop app is not installed".into());
+    }
+    // A worker may already belong to a different COM apartment. Only balance
+    // successful initialization calls, and drop the manager before uninitializing.
+    let result = unsafe {
+        let init = CoInitializeEx(None, COINIT_MULTITHREADED);
+        if init.is_err() && init != RPC_E_CHANGED_MODE {
+            return Err(format!("Could not initialize COM: {init:?}"));
+        }
+        let activation = CoCreateInstance::<_, IApplicationActivationManager>(
+            &ApplicationActivationManager,
+            None,
+            CLSCTX_LOCAL_SERVER,
+        )
+        .and_then(|manager| {
+            manager.ActivateApplication(
+                w!("OpenAI.Codex_2p2nqsd0c76g0!App"),
+                PCWSTR::null(),
+                AO_NONE,
+            )
+        });
+        if init.is_ok() {
+            CoUninitialize();
+        }
+        activation
+    };
+    result.map_err(|e| format!("Could not launch ChatGPT desktop app: {e}"))?;
+    Ok(json!({"success": true, "message": "ChatGPT desktop app launch requested"}))
+}
+
+#[cfg(not(windows))]
+pub fn start() -> Result<Value, String> {
     #[cfg(target_os = "macos")]
     let mut command = {
         let mut value = Command::new("open");

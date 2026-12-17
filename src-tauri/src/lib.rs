@@ -157,8 +157,8 @@ mod worker_tests {
 
 fn status_response(state: &AppState) -> Result<Value, String> {
     let settings = config::load()?;
-    let active = auth::current()?;
     let mut accounts = state.accounts.lock().map_err(|e| e.to_string())?.clone();
+    let active = auth::current()?;
     router::mark_active(&mut accounts, active.as_ref());
     let active_public = public_active(active.as_ref(), &accounts);
     let public_accounts = router::public_accounts(&accounts);
@@ -202,25 +202,70 @@ async fn sync_accounts_core(state: &AppState, password: Option<String>) -> Resul
     }
     let database = router::fetch_database(&state.client, url, &password).await?;
     let mut accounts = router::extract_accounts(&database);
-    let active = auth::current()?;
-    router::mark_active(&mut accounts, active.as_ref());
     // Saved accounts before this sync: a failed usage fetch keeps their last good values.
     let previous_accounts = state.accounts.lock().map_err(|e| e.to_string())?.clone();
-    for account in &mut accounts {
+    // Poll all usage requests together, keeping each result in its original row.
+    futures_util::future::join_all(accounts.iter_mut().map(|account| async {
         let previous = previous_accounts
             .iter()
             .find(|old| old["id"] == account["id"]);
         let result = usage::fetch(&state.client, account).await;
         usage::apply_fetch_result(account, previous, result);
-    }
+    }))
+    .await;
+    // A switch may have completed while the quota requests were in flight.
+    let mut cache = state.accounts.lock().map_err(|e| e.to_string())?;
+    let active = auth::current()?;
+    router::mark_active(&mut accounts, active.as_ref());
     persist_accounts(&accounts)?;
-    *state.accounts.lock().map_err(|e| e.to_string())? = accounts.clone();
+    *cache = accounts.clone();
+    drop(cache);
     Ok(json!({
         "success": true,
         "accounts": router::public_accounts(&accounts),
         "activeAccount": public_active(active.as_ref(), &accounts),
         "routerUrl": router::clean_url(url)
     }))
+}
+
+#[tauri::command]
+async fn reset_credits(
+    state: tauri::State<'_, AppState>,
+    account_id: String,
+) -> Result<Value, String> {
+    reset_credits_core(&state, &account_id).await
+}
+
+async fn reset_credits_core(state: &AppState, account_id: &str) -> Result<Value, String> {
+    static RESET: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = RESET
+        .try_lock()
+        .map_err(|_| "A reset request is already in progress")?;
+    {
+        let mut accounts = state.accounts.lock().map_err(|_| "Reset unavailable")?;
+        let account = accounts
+            .iter_mut()
+            .find(|a| a["id"].as_str() == Some(account_id) && !account_id.is_empty())
+            .ok_or("Selected account is unavailable")?;
+        let usage = &account["usage"];
+        if !usage.is_object()
+            || usage.get("error").is_some()
+            || usage["stale"] == true
+            || usage["resetCredits"].as_u64().unwrap_or(0) == 0
+        {
+            return Err("Fresh usage with reset credits is required".into());
+        }
+        // Require another sync before any subsequent attempt, including ambiguous outcomes.
+        account["usage"]["resetCredits"] = json!(0);
+    }
+    let settings = config::load().map_err(|_| "Reset configuration unavailable")?;
+    let url = settings["routerUrl"]
+        .as_str()
+        .ok_or("Reset configuration unavailable")?;
+    let password = settings["password"]
+        .as_str()
+        .ok_or("Reset configuration unavailable")?;
+    router::reset_credits(url, password, account_id).await
 }
 
 #[tauri::command]
@@ -451,6 +496,7 @@ pub fn run() {
             set_autostart,
             get_status,
             sync_accounts,
+            reset_credits,
             switch_account,
             stop_desktop,
             start_desktop

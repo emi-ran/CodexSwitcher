@@ -561,11 +561,12 @@ dependencies = [
 
 [[package]]
 name = "codexswitcher"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
  "chrono",
+ "futures-util",
  "rand 0.8.8",
  "reqwest 0.12.28",
  "scrypt",
@@ -576,6 +577,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-autostart",
  "tauri-plugin-single-instance",
+ "tokio",
  "windows 0.61.3",
 ]
 

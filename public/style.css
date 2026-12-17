@@ -950,7 +950,21 @@ body {
   background: var(--ok-soft);
   border-radius: 6px;
   white-space: nowrap;
-  cursor: help;
+  cursor: pointer;
+  border: 1px solid transparent;
+}
+
+.credits-pill:hover {
+  border-color: currentColor;
+}
+
+#resetAccount {
+  overflow-wrap: anywhere;
+}
+
+#resetMessage {
+  font-size: 14px;
+  line-height: 1.55;
 }
 
 .quota-cell {
@@ -1042,6 +1056,13 @@ body {
 .row-quota-unknown {
   font-size: 13px;
   color: var(--text-3);
+}
+
+.saved-quota {
+  margin-top: 3px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-2);
 }
 
 .row-error-badge {

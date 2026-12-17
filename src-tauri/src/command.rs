@@ -36,6 +36,7 @@ const COMMAND_WORDS: &[&str] = &[
     "-V",
     "list",
     "current",
+    "reset",
     "switch",
     DAEMON_HELPER_ARG,
 ];
@@ -56,6 +57,11 @@ Commands:
                                  --refresh is accepted and does nothing.
   current [--json]               Syncs first, then shows the account that matches auth.json.
                                  Fails when no cached account matches.
+  reset <selector> [--yes] [--json]
+                                 Syncs first. Spends one reset credit on the selected account
+                                 without switching. Type yes to confirm, or pass --yes.
+                                 Non-interactive use requires --yes. Never retry an unknown
+                                 outcome automatically. Check credits in 9Router first.
   switch <selector> [options]    Does NOT sync: uses the cached accounts. Makes one active.
   help, --help, -h               This text. Also after a command: "switch --help" only prints
                                  help and never switches.
@@ -130,6 +136,9 @@ Exit codes:
 JSON (success; "ok":true is always added):
   list    {"refreshed","warnings":[...],"count","accounts":[ACCOUNT...]}
   current {"refreshed","warnings":[...],"account":ACCOUNT}
+  reset   {"id","code":"reset","reset":true,"windowsReset"}
+          Failures include code (no_credit, nothing_to_reset, unknown, cancelled,
+          confirmation_required or unavailable) and ok:false. Exit code 1.
   switch  {"switched":{"id","email","plan","accountId"},"mode":"auth-only"|"daemon-restart"|
            "full-restart","backupPath","steps":[...],"daemon":{"action":"none"|"restarted"|
            "scheduled"|"failed","stopped","started"},"running":{"desktopApp",
@@ -150,6 +159,7 @@ enum Command {
     Version,
     List { plan: Option<String> },
     Current,
+    Reset { selector: String, yes: bool },
     Switch {
         selector: String,
         restart: bool,
@@ -196,6 +206,7 @@ fn render_request(args: &[String]) -> Output {
         Ok(command) => execute(command),
         Err(UsageError(message)) => Err(Failure {
             code: EXIT_USAGE,
+            reset_code: None,
             message,
         }),
     };
@@ -211,13 +222,14 @@ fn parse(args: &[String]) -> Result<Command, UsageError> {
         "help" | "--help" | "-h" => return Ok(Command::Help),
         "--version" | "-V" => return Ok(Command::Version),
         DAEMON_HELPER_ARG => return Ok(Command::DaemonHelper),
-        "list" | "current" | "switch" => {}
+        "list" | "current" | "switch" | "reset" => {}
         other => {
             return Err(UsageError(format!(
                 "Unknown command '{other}'. Run 'codexswitcher-cli help' for the commands."
             )))
         }
     }
+    let mut yes = false;
     let mut restart = false;
     let mut no_daemon_restart = false;
     let mut plan: Option<String> = None;
@@ -235,6 +247,7 @@ fn parse(args: &[String]) -> Result<Command, UsageError> {
             "--json" if inline.is_none() => {}
             // Accepted for compatibility: list and current always refresh first.
             "--refresh" if name == "list" && inline.is_none() => {}
+            "--yes" if name == "reset" && inline.is_none() => yes = true,
             "--restart" if name == "switch" && inline.is_none() => restart = true,
             "--no-daemon-restart" if name == "switch" && inline.is_none() => {
                 no_daemon_restart = true
@@ -257,7 +270,7 @@ fn parse(args: &[String]) -> Result<Command, UsageError> {
                 return Err(UsageError(format!("Unknown option '{arg}' for '{name}'.")))
             }
             _ => {
-                if name != "switch" {
+                if name != "switch" && name != "reset" {
                     return Err(UsageError(format!("'{name}' takes no account selector.")));
                 }
                 if selector.is_some() {
@@ -273,6 +286,12 @@ fn parse(args: &[String]) -> Result<Command, UsageError> {
     match name.as_str() {
         "list" => Ok(Command::List { plan }),
         "current" => Ok(Command::Current),
+        "reset" => {
+            let selector = selector.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+                usage("reset needs a connection id, email or ChatGPT account id.")
+            })?;
+            Ok(Command::Reset { selector, yes })
+        }
         _ => match selector {
             Some(selector) => Ok(Command::Switch {
                 selector,
@@ -299,6 +318,7 @@ pub struct Output {
 #[derive(Debug)]
 struct Failure {
     code: i32,
+    reset_code: Option<&'static str>,
     message: String,
 }
 
@@ -306,6 +326,7 @@ impl Failure {
     fn failed(message: impl Into<String>) -> Self {
         Failure {
             code: EXIT_FAILED,
+            reset_code: None,
             message: message.into(),
         }
     }
@@ -340,11 +361,21 @@ fn render(json: bool, outcome: Outcome) -> Output {
                 stderr: String::new(),
             },
         },
-        Err(failure) if json => Output {
-            code: failure.code,
-            stdout: line(&json!({"ok": false, "error": failure.message})),
-            stderr: String::new(),
-        },
+        Err(failure) if json => {
+            let mut data = json!({"ok": false, "error": failure.message});
+            if let Some(code) = failure.reset_code {
+                data["code"] = json!(code);
+                if matches!(code, "nothing_to_reset" | "no_credit") {
+                    data["reset"] = json!(false);
+                    data["windowsReset"] = json!(0);
+                }
+            }
+            Output {
+                code: failure.code,
+                stdout: line(&data),
+                stderr: String::new(),
+            }
+        }
         Err(failure) => Output {
             code: failure.code,
             stdout: String::new(),
@@ -379,6 +410,10 @@ fn execute(command: Command) -> Outcome {
         }
         Command::List { plan } => list(plan.as_deref()),
         Command::Current => current(),
+        Command::Reset { selector, yes } => reset(&selector, yes).map_err(|mut failure| {
+            failure.reset_code.get_or_insert("unavailable");
+            failure
+        }),
         Command::Switch {
             selector,
             restart,
@@ -503,6 +538,78 @@ fn warnings_text(warnings: &[String]) -> String {
         .iter()
         .map(|warning| format!("Warning: {warning}\n"))
         .collect()
+}
+
+fn reset(selector: &str, yes: bool) -> Outcome {
+    use std::io::{self, IsTerminal, Write};
+
+    let fail = |code, message| Failure {
+        reset_code: Some(code),
+        ..Failure::failed(message)
+    };
+    if !yes && (!io::stdin().is_terminal() || !io::stderr().is_terminal()) {
+        return Err(fail(
+            "confirmation_required",
+            "An interactive terminal or explicit --yes is required to spend a reset credit.",
+        ));
+    }
+
+    let state = load_state()?;
+    if !refresh_cache(&state) {
+        return Err(Failure::failed(GENERIC_SYNC_ERROR));
+    }
+    let (id, email, credits) = {
+        let accounts = state
+            .accounts
+            .lock()
+            .map_err(|_| Failure::failed(CACHE_ERROR))?;
+        let id = resolve_selector(&accounts, selector)?;
+        let account = accounts
+            .iter()
+            .find(|a| a["id"] == id && !id.is_empty())
+            .ok_or_else(|| Failure::failed("Missing connection id."))?;
+        let credits = account["usage"]["resetCredits"]
+            .as_u64()
+            .ok_or_else(|| Failure::failed("Fresh reset credit information is unavailable."))?;
+        (id, text_cell(&account["email"]), credits)
+    };
+    if credits == 0 {
+        return Err(fail("no_credit", "No reset credits available."));
+    }
+    if !yes {
+        let prompt = format!(
+            "Spend 1 of {credits} reset credits for {email:?} ({id:?})? Type yes to confirm: "
+        );
+        let mut err = io::stderr();
+        err.write_all(prompt.as_bytes())
+            .and_then(|_| err.flush())
+            .map_err(|_| Failure::failed("Could not display the confirmation."))?;
+        let mut answer = String::new();
+        if io::stdin().read_line(&mut answer).is_err() || !answer.trim().eq_ignore_ascii_case("yes")
+        {
+            return Err(fail("cancelled", "Reset cancelled."));
+        }
+    }
+
+    let result = tauri::async_runtime::block_on(crate::reset_credits_core(&state, &id))
+        .map_err(|_| Failure::failed("Could not prepare the reset request."))?;
+    match result["code"].as_str() {
+        Some("reset") if result["success"] == true => Ok(Success {
+            data: object(json!({
+                "id": id, "code": "reset", "reset": true, "windowsReset": result["windowsReset"]
+            })),
+            text: format!("Quota reset for {email:?} ({id:?}). Run list to refresh credits.\n"),
+        }),
+        Some("no_credit") => Err(fail("no_credit", "No reset credits available.")),
+        Some("nothing_to_reset") => Err(fail(
+            "nothing_to_reset",
+            "No usage windows to reset on this account.",
+        )),
+        _ => Err(fail(
+            "unknown",
+            "Reset unconfirmed. Check credits in 9Router before trying again.",
+        )),
+    }
 }
 
 fn switch(selector: &str, restart: bool, no_daemon_restart: bool) -> Outcome {

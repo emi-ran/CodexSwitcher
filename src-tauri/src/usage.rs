@@ -5,11 +5,11 @@ const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 
-async fn request(
+async fn request_once(
     client: &reqwest::Client,
     access_token: &str,
     account_id: Option<&str>,
-) -> Result<reqwest::Response, String> {
+) -> Result<reqwest::Response, reqwest::Error> {
     let mut call = client
         .get(USAGE_URL)
         .header(AUTHORIZATION, format!("Bearer {access_token}"))
@@ -20,21 +20,59 @@ async fn request(
     if let Some(id) = account_id {
         call = call.header("chatgpt-account-id", id);
     }
-    call.send()
-        .await
-        .map_err(|e| format!("Could not fetch usage: {e}"))
+    call.timeout(std::time::Duration::from_secs(6)).send().await
+}
+
+// Retry only the read-only quota request. Never replay a rotating refresh token.
+async fn request(
+    client: &reqwest::Client,
+    access_token: &str,
+    account_id: Option<&str>,
+    retries: &mut u32,
+) -> Result<reqwest::Response, String> {
+    use std::time::Duration;
+    loop {
+        let result = request_once(client, access_token, account_id).await;
+        let mut delay = Duration::from_millis((250 << *retries) + rand::random::<u8>() as u64);
+        let retry = match &result {
+            Err(err) => err.is_timeout() || err.is_connect() || err.is_request(),
+            Ok(response) => {
+                let status = response.status();
+                let transient = status.is_server_error() || matches!(status.as_u16(), 408 | 429);
+                let cooldown = response.headers().get(reqwest::header::RETRY_AFTER);
+                // Leave long or unrecognized server cooldowns for the next sync.
+                transient
+                    && cooldown.is_none_or(|header| {
+                        let seconds = header.to_str().ok().and_then(|v| v.parse::<u64>().ok());
+                        if let Some(seconds @ 0..=5) = seconds {
+                            delay = delay.max(Duration::from_secs(seconds));
+                            true
+                        } else {
+                            false
+                        }
+                    })
+            }
+        };
+        if !retry || *retries >= 3 {
+            return result.map_err(|e| format!("Could not fetch usage: {e}"));
+        }
+        *retries += 1;
+        drop(result);
+        tokio::time::sleep(delay).await;
+    }
 }
 
 pub async fn fetch(client: &reqwest::Client, account: &mut Value) -> Result<Option<Value>, String> {
     let tokens = &account["tokens"];
     let Some(mut access_token) = tokens["access_token"].as_str().map(str::to_owned) else {
-        return Ok(None);
+        return Err("Missing access token".into());
     };
     let account_id = account["accountId"]
         .as_str()
         .or_else(|| tokens["account_id"].as_str())
         .map(str::to_owned);
-    let mut response = request(client, &access_token, account_id.as_deref()).await?;
+    let mut retries = 0;
+    let mut response = request(client, &access_token, account_id.as_deref(), &mut retries).await?;
     if response.status() == reqwest::StatusCode::UNAUTHORIZED {
         if let Some(refresh_token) = account["tokens"]["refresh_token"].as_str() {
             let token_response = client
@@ -61,7 +99,8 @@ pub async fn fetch(client: &reqwest::Client, account: &mut Value) -> Result<Opti
                         account["tokens"][field] = Value::String(token.to_owned());
                     }
                 }
-                response = request(client, &access_token, account_id.as_deref()).await?;
+                response =
+                    request(client, &access_token, account_id.as_deref(), &mut retries).await?;
             }
         }
     }
@@ -74,6 +113,9 @@ pub async fn fetch(client: &reqwest::Client, account: &mut Value) -> Result<Opti
         .json()
         .await
         .map_err(|_| "Invalid usage response")?;
+    if !data["rate_limit"].is_object() {
+        return Err("Missing quota data".into());
+    }
     apply_live_plan(account, &data);
     let rate = &data["rate_limit"];
     fn window(value: &Value, default_limit: u64) -> Value {

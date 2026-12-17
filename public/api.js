@@ -11,6 +11,9 @@ async function apiFetch(path, options = {}) {
       case '/api/sync':
         data = await invoke('sync_accounts', { password: body.password || null });
         break;
+      case '/api/reset-credits':
+        data = await invoke('reset_credits', { accountId: body.accountId });
+        break;
       case '/api/switch':
         data = await invoke('switch_account', { accountId: body.accountId });
         break;

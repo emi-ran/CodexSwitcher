@@ -353,7 +353,7 @@ fn switch_account_core(
     let cache_warning = persist_accounts(&accounts).err();
     Ok(json!({
         "success": true,
-        "switchResult": {"success": true, "wasRunning": was_running, "steps": steps, "backupPath": backup, "launched": launched, "cacheWarning": cache_warning, "cli": cli_json},
+        "switchResult": {"success": true, "wasRunning": was_running, "steps": steps, "backupPath": backup, "launched": launched, "cacheWarning": cache_warning, "cli": cli_json, "otherUserCli": cli::other_user_sessions()},
         "activeAccount": public_active(active.as_ref(), &accounts),
         "accounts": router::public_accounts(&accounts)
     }))

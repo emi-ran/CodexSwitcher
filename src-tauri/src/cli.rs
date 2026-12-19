@@ -829,6 +829,37 @@ pub fn status() -> Value {
     })
 }
 
+/// Codex processes owned by another user, typically started with `sudo codex`. They read that
+/// user's Codex folder, so a switch never reaches them.
+#[cfg(unix)]
+pub fn other_user_sessions() -> usize {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_user(UpdateKind::Always),
+    );
+    let Some(own) = sysinfo::get_current_pid()
+        .ok()
+        .and_then(|pid| system.process(pid))
+        .and_then(|process| process.user_id())
+    else {
+        return 0;
+    };
+    system
+        .processes()
+        .values()
+        .filter(|p| p.thread_kind().is_none() && p.name() == "codex")
+        .filter(|p| p.user_id().is_some_and(|user| user != own))
+        .count()
+}
+
+#[cfg(not(unix))]
+pub fn other_user_sessions() -> usize {
+    0
+}
+
 /// Daemon state and embedded session count, for a plain command-line switch. Remote sessions
 /// are not counted.
 pub struct SwitchCensus {
@@ -1024,17 +1055,10 @@ fn type_command(shell_pid: u32, command: &str) -> Result<(), String> {
     console::type_line(shell_pid, command)
 }
 
-fn codex_home() -> Option<PathBuf> {
-    match std::env::var_os("CODEX_HOME") {
-        Some(v) if !v.is_empty() => Some(PathBuf::from(v)),
-        _ => vault::codex_dir().ok(),
-    }
-}
-
 /// Reads the first line of rollout files modified at or after `min_modified`.
 fn read_rollouts(min_modified: u64) -> Vec<Rollout> {
     let mut out = Vec::new();
-    if let Some(home) = codex_home() {
+    if let Ok(home) = vault::codex_home() {
         walk_rollouts(&home.join("sessions"), 0, min_modified, &mut out);
     }
     out

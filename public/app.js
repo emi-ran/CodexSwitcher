@@ -457,6 +457,10 @@ async function handleSwitch(account) {
     if (cliFailed > 0) {
       appendSwitchStep(6, 'error', t('cliStepFailed', cliFailed));
     }
+    const otherUserCli = data.switchResult?.otherUserCli || 0;
+    if (otherUserCli > 0) {
+      appendSwitchStep(9, 'error', t('cliStepOtherUser', otherUserCli));
+    }
     const cliDropped = cli.droppedFlags || 0;
     if (cliDropped > 0) {
       const message = t('cliDroppedFlags', cliDropped);

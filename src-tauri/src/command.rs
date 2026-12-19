@@ -713,12 +713,23 @@ fn switch(selector: &str, restart: bool, no_daemon_restart: bool) -> Outcome {
                 warnings.push("The ChatGPT desktop app is running. It was not touched; it keeps the previous account until it restarts and may overwrite auth.json.".into());
             }
             if after.embedded_sessions > 0 {
+                let hint = if cfg!(windows) {
+                    "use --restart to close and resume them"
+                } else {
+                    "restart them by hand"
+                };
                 warnings.push(format!(
-                    "{} embedded Codex CLI session(s) keep the previous account. They were not touched; use --restart to close and resume them.",
+                    "{} embedded Codex CLI session(s) keep the previous account. They were not touched; {hint}.",
                     after.embedded_sessions
                 ));
             }
         }
+    }
+    let other_user = switch_result["otherUserCli"].as_u64().unwrap_or(0);
+    if other_user > 0 {
+        warnings.push(format!(
+            "{other_user} Codex process(es) run as another user, for example with sudo. They read that user's Codex folder and do not get this account; start codex without sudo."
+        ));
     }
     if daemon.action == "failed" {
         warnings.push("The Codex daemon could not be restarted; daemon-connected sessions keep the previous account.".into());

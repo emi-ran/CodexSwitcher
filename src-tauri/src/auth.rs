@@ -7,7 +7,7 @@ use std::fs;
 use std::path::PathBuf;
 
 pub fn path() -> Result<PathBuf, String> {
-    Ok(vault::codex_dir()?.join("auth.json"))
+    Ok(vault::codex_home()?.join("auth.json"))
 }
 
 fn claims(token: &str) -> Option<Value> {
@@ -63,7 +63,7 @@ pub fn write_account(account: &Value) -> Result<Option<PathBuf>, String> {
     }
     let destination = path()?;
     let backup = if destination.exists() {
-        let backup_dir = vault::codex_dir()?.join("backups");
+        let backup_dir = vault::codex_home()?.join("backups");
         fs::create_dir_all(&backup_dir).map_err(|e| e.to_string())?;
         let backup_file = backup_dir.join(format!(
             "auth.json.bak.{}",

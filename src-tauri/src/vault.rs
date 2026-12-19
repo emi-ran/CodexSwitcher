@@ -17,6 +17,31 @@ pub fn codex_dir() -> Result<PathBuf, String> {
     Ok(PathBuf::from(home).join(".codex"))
 }
 
+/// The folder the Codex CLI reads `auth.json` from. Switcher's own files stay in `codex_dir`.
+pub fn codex_home() -> Result<PathBuf, String> {
+    if let Some(home) = std::env::var_os("CODEX_HOME").filter(|value| !value.is_empty()) {
+        return Ok(PathBuf::from(home));
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(home) = omarchy_codex_home() {
+        return Ok(home);
+    }
+    codex_dir()
+}
+
+/// Omarchy's account picker sets CODEX_HOME only for the `codex` process itself, so ask it.
+/// It prints nothing for the main account and does not exist on other distributions.
+#[cfg(target_os = "linux")]
+fn omarchy_codex_home() -> Option<PathBuf> {
+    let output = std::process::Command::new("omarchy-agent-account-home")
+        .arg("codex")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let path = String::from_utf8(output.stdout).ok()?;
+    Some(PathBuf::from(path.trim())).filter(|path| path.is_absolute())
+}
+
 fn vault_key() -> Result<[u8; 32], String> {
     #[cfg(windows)]
     let values = (

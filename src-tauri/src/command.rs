@@ -7,7 +7,7 @@
 //! consoles) cannot misplace it. Settings and the 9Router password are never read or printed
 //! here; token and API key fields are never serialized.
 
-use crate::{auth, cli, desktop, router, usage, AppState, SwitchMode};
+use crate::{auth, cli, config, desktop, router, usage, AppState, SwitchMode};
 use chrono::{DateTime, Local, Utc};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -38,6 +38,7 @@ const COMMAND_WORDS: &[&str] = &[
     "current",
     "reset",
     "switch",
+    "config",
     DAEMON_HELPER_ARG,
 ];
 
@@ -46,11 +47,18 @@ const HELP: &str = r#"CodexSwitcher command line (for scripts and AI agents)
 Usage: codexswitcher-cli <command> [options]
 codexswitcher-cli.exe is a console program next to codexswitcher.exe. It is not on PATH:
 call it by its full path.
-It lists the 9Router accounts saved by the app and switches the active Codex account
-(auth.json). It cannot set up 9Router or change settings, and it never prints tokens, API
-keys, the router URL or the password.
+It lists the 9Router accounts saved by the app, configures the 9Router connection, and switches
+the active Codex account (auth.json). It never prints tokens, API keys, the router URL or the
+password.
 
 Commands:
+  config [status] [--json]       Shows whether the 9Router URL and password are set (no values
+                                 are printed).
+  config set [--url <url>] [--password-stdin] [--launch-desktop <true|false>]
+             [--restart-cli <true|false>] [--json]
+                                 Saves 9Router settings to the encrypted config file. Passwords
+                                 are read only from stdin (--password-stdin), never as an
+                                 argument. Omitted options keep their saved values.
   list [--plan <plan>] [--json]  Syncs from 9Router first (the app's sync), then lists the
                                  accounts: plan, remaining usage, resets, credits, fetch time.
                                  --plan keeps one plan (case-insensitive, after the sync).
@@ -134,6 +142,7 @@ Exit codes:
   2  bad usage: unknown command or option, missing value, conflicting options
 
 JSON (success; "ok":true is always added):
+  config  {"configured","hasUrl","hasPassword","launchDesktopAfterSwitch","restartCliAfterSwitch"}
   list    {"refreshed","warnings":[...],"count","accounts":[ACCOUNT...]}
   current {"refreshed","warnings":[...],"account":ACCOUNT}
   reset   {"id","code":"reset","reset":true,"windowsReset"}
@@ -157,6 +166,13 @@ JSON (success; "ok":true is always added):
 enum Command {
     Help,
     Version,
+    ConfigStatus,
+    ConfigSet {
+        url: Option<String>,
+        password_stdin: bool,
+        launch_desktop: Option<bool>,
+        restart_cli: Option<bool>,
+    },
     List { plan: Option<String> },
     Current,
     Reset { selector: String, yes: bool },
@@ -222,6 +238,7 @@ fn parse(args: &[String]) -> Result<Command, UsageError> {
         "help" | "--help" | "-h" => return Ok(Command::Help),
         "--version" | "-V" => return Ok(Command::Version),
         DAEMON_HELPER_ARG => return Ok(Command::DaemonHelper),
+        "config" => return parse_config(rest),
         "list" | "current" | "switch" | "reset" => {}
         other => {
             return Err(UsageError(format!(
@@ -395,6 +412,201 @@ fn object(value: Value) -> Option<Map<String, Value>> {
 // Commands
 // ---------------------------------------------------------------------------
 
+fn parse_bool_flag(flag: &str, value: &str) -> Result<bool, UsageError> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" => Ok(false),
+        _ => Err(UsageError(format!(
+            "{flag} needs true or false."
+        ))),
+    }
+}
+
+fn parse_config(rest: &[String]) -> Result<Command, UsageError> {
+    let usage = |message: &str| UsageError(message.to_owned());
+    let (sub, opts) = match rest.first().map(String::as_str) {
+        None => ("status", &rest[..]),
+        Some("--help" | "-h") => return Ok(Command::Help),
+        Some("--json") => ("status", rest),
+        Some("status") => ("status", &rest[1..]),
+        Some("set") => ("set", &rest[1..]),
+        Some(other) if other.starts_with('-') => {
+            return Err(UsageError(format!("Unknown option '{other}' for 'config'.")))
+        }
+        Some(other) => {
+            return Err(UsageError(format!(
+                "Unknown config subcommand '{other}'. Use 'config status' or 'config set'."
+            )))
+        }
+    };
+    if sub == "status" {
+        for arg in opts {
+            match arg.as_str() {
+                "--help" | "-h" => return Ok(Command::Help),
+                "--json" => {}
+                other => {
+                    return Err(UsageError(format!(
+                        "Unknown option '{other}' for 'config status'."
+                    )))
+                }
+            }
+        }
+        return Ok(Command::ConfigStatus);
+    }
+    let mut url: Option<String> = None;
+    let mut password_stdin = false;
+    let mut launch_desktop: Option<bool> = None;
+    let mut restart_cli: Option<bool> = None;
+    let mut iter = opts.iter();
+    while let Some(arg) = iter.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value.to_owned())),
+            _ => (arg.as_str(), None),
+        };
+        match flag {
+            "--help" | "-h" if inline.is_none() => return Ok(Command::Help),
+            "--json" if inline.is_none() => {}
+            "--password-stdin" if inline.is_none() => password_stdin = true,
+            "--password" => {
+                return Err(usage(
+                    "Do not pass passwords as arguments; use --password-stdin instead.",
+                ))
+            }
+            "--url" => {
+                let value = match inline {
+                    Some(value) => value,
+                    None => iter
+                        .next()
+                        .filter(|value| !value.starts_with('-'))
+                        .cloned()
+                        .ok_or_else(|| usage("--url needs a value, for example https://router.example.com."))?,
+                };
+                if value.trim().is_empty() {
+                    return Err(usage("--url needs a value, for example https://router.example.com."));
+                }
+                url = Some(value.trim().to_owned());
+            }
+            "--launch-desktop" | "--restart-cli" => {
+                let value = match inline {
+                    Some(value) => value,
+                    None => iter
+                        .next()
+                        .cloned()
+                        .ok_or_else(|| usage(&format!("{flag} needs true or false.")))?,
+                };
+                let parsed = parse_bool_flag(flag, &value)?;
+                if flag == "--launch-desktop" {
+                    launch_desktop = Some(parsed);
+                } else {
+                    restart_cli = Some(parsed);
+                }
+            }
+            _ => {
+                return Err(UsageError(format!(
+                    "Unknown option '{arg}' for 'config set'."
+                )))
+            }
+        }
+    }
+    if url.is_none() && !password_stdin && launch_desktop.is_none() && restart_cli.is_none() {
+        return Err(usage(
+            "config set needs at least one option: --url, --password-stdin, --launch-desktop or --restart-cli.",
+        ));
+    }
+    Ok(Command::ConfigSet {
+        url,
+        password_stdin,
+        launch_desktop,
+        restart_cli,
+    })
+}
+
+fn config_view(cfg: &Value) -> Value {
+    let has_url = cfg["routerUrl"]
+        .as_str()
+        .is_some_and(|value| !value.trim().is_empty());
+    let has_password = cfg["hasPassword"]
+        .as_bool()
+        .unwrap_or_else(|| cfg["password"].as_str().is_some_and(|value| !value.trim().is_empty()));
+    let launch_desktop = cfg["launchDesktopAfterSwitch"].as_bool().unwrap_or(true);
+    let restart_cli = cfg["restartCliAfterSwitch"].as_bool().unwrap_or(true);
+    json!({
+        "configured": has_url && has_password,
+        "hasUrl": has_url,
+        "hasPassword": has_password,
+        "launchDesktopAfterSwitch": launch_desktop,
+        "restartCliAfterSwitch": restart_cli
+    })
+}
+
+fn config_success(cfg: &Value, saved: bool) -> Success {
+    let view = config_view(cfg);
+    let heading = if saved { "Config saved" } else { "Config status" };
+    let text = format!(
+        "{heading}: configured={} url={} password={} launchDesktop={} restartCli={}\n",
+        view["configured"].as_bool().unwrap_or(false),
+        if view["hasUrl"].as_bool().unwrap_or(false) { "set" } else { "missing" },
+        if view["hasPassword"].as_bool().unwrap_or(false) { "set" } else { "missing" },
+        view["launchDesktopAfterSwitch"].as_bool().unwrap_or(true),
+        view["restartCliAfterSwitch"].as_bool().unwrap_or(true),
+    );
+    Success {
+        data: object(view),
+        text,
+    }
+}
+
+fn config_status() -> Outcome {
+    let cfg = config::load().map_err(|_| Failure::failed("Could not read the encrypted config file."))?;
+    Ok(config_success(&cfg, false))
+}
+
+fn config_set(
+    url: Option<String>,
+    password_stdin: bool,
+    launch_desktop: Option<bool>,
+    restart_cli: Option<bool>,
+) -> Outcome {
+    use std::io::Read;
+    let current = config::load().unwrap_or_else(|_| json!({}));
+    let router_url = url
+        .or_else(|| current["routerUrl"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    if router_url.trim().is_empty() {
+        return Err(Failure {
+            code: EXIT_USAGE,
+            reset_code: None,
+            message: "Router URL is required. Pass --url https://...".into(),
+        });
+    }
+    let password = if password_stdin {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|_| Failure::failed("Could not read password from stdin."))?;
+        let trimmed = buf.trim_end_matches(&['\r', '\n'][..]).to_owned();
+        if trimmed.trim().is_empty() {
+            return Err(Failure {
+                code: EXIT_USAGE,
+                reset_code: None,
+                message: "No password received on stdin.".into(),
+            });
+        }
+        trimmed
+    } else {
+        String::new()
+    };
+    let launch_desktop = launch_desktop
+        .or_else(|| current["launchDesktopAfterSwitch"].as_bool())
+        .unwrap_or(true);
+    let restart_cli = restart_cli
+        .or_else(|| current["restartCliAfterSwitch"].as_bool())
+        .unwrap_or(true);
+    let saved = config::save(router_url, password, launch_desktop, restart_cli)
+        .map_err(Failure::failed)?;
+    Ok(config_success(&saved, true))
+}
+
 fn execute(command: Command) -> Outcome {
     match command {
         Command::Help => Ok(Success {
@@ -408,6 +620,13 @@ fn execute(command: Command) -> Outcome {
                 text: format!("codexswitcher {version}\n"),
             })
         }
+        Command::ConfigStatus => config_status(),
+        Command::ConfigSet {
+            url,
+            password_stdin,
+            launch_desktop,
+            restart_cli,
+        } => config_set(url, password_stdin, launch_desktop, restart_cli),
         Command::List { plan } => list(plan.as_deref()),
         Command::Current => current(),
         Command::Reset { selector, yes } => reset(&selector, yes).map_err(|mut failure| {
@@ -1663,5 +1882,47 @@ mod tests {
         let text_failure = render(false, Err(Failure::failed("Nope.")));
         assert!(text_failure.stdout.is_empty());
         assert_eq!(text_failure.stderr, "codexswitcher: Nope.\n");
+    }
+
+    #[test]
+    fn config_command_parsing_and_secret_free_output() {
+        assert_eq!(parse(&args(&["config"])).unwrap(), Command::ConfigStatus);
+        assert_eq!(parse(&args(&["config", "status", "--json"])).unwrap(), Command::ConfigStatus);
+        assert_eq!(
+            parse(&args(&["config", "set", "--url", "https://router.example.test", "--password-stdin", "--launch-desktop=false"])).unwrap(),
+            Command::ConfigSet {
+                url: Some("https://router.example.test".into()),
+                password_stdin: true,
+                launch_desktop: Some(false),
+                restart_cli: None,
+            }
+        );
+        // Reject plaintext password on argv.
+        assert!(parse(&args(&["config", "set", "--password", "secret"])).is_err());
+        // Reject empty config set.
+        assert!(parse(&args(&["config", "set"])).is_err());
+        // Reject invalid boolean.
+        assert!(parse(&args(&["config", "set", "--restart-cli", "maybe"])).is_err());
+        // Help works after config.
+        assert_eq!(parse(&args(&["config", "set", "--help"])).unwrap(), Command::Help);
+        // Status output never prints URL or password.
+        let cfg = json!({
+            "routerUrl": "https://router.example.test",
+            "password": "super-secret-password",
+            "hasPassword": true,
+            "launchDesktopAfterSwitch": false,
+            "restartCliAfterSwitch": true
+        });
+        let rendered = render(true, Ok(config_success(&cfg, true)));
+        assert_eq!(rendered.code, EXIT_OK);
+        assert!(!rendered.stdout.contains("router.example.test"));
+        assert!(!rendered.stdout.contains("super-secret-password"));
+        let parsed: Value = serde_json::from_str(&rendered.stdout).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["configured"], true);
+        assert_eq!(parsed["hasUrl"], true);
+        assert_eq!(parsed["hasPassword"], true);
+        assert_eq!(parsed["launchDesktopAfterSwitch"], false);
+        assert_eq!(parsed["restartCliAfterSwitch"], true);
     }
 }

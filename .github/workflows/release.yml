@@ -70,15 +70,19 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
+          version=$(node -p "require('./package.json').version")
           mkdir -p release-assets
           if [ "$RUNNER_OS" = Linux ]; then
             cp src-tauri/target/release/bundle/deb/*.deb release-assets/
             cp src-tauri/target/release/bundle/appimage/*.AppImage release-assets/
+            cp src-tauri/target/release/codexswitcher-cli "release-assets/CodexSwitcher-${version}-cli-linux-x64"
+            chmod +x "release-assets/CodexSwitcher-${version}-cli-linux-x64"
           else
-            version=$(node -p "require('./package.json').version")
             dmg=(src-tauri/target/release/bundle/dmg/*.dmg)
             test "${#dmg[@]}" -eq 1
             cp "${dmg[0]}" "release-assets/CodexSwitcher-${version}-${{ matrix.id }}.dmg"
+            cp src-tauri/target/release/codexswitcher-cli "release-assets/CodexSwitcher-${version}-cli-${{ matrix.id }}"
+            chmod +x "release-assets/CodexSwitcher-${version}-cli-${{ matrix.id }}"
           fi
       - uses: actions/upload-artifact@v4
         with:

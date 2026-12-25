@@ -29,8 +29,11 @@ const packages = [
   [/cli.*\.exe$/, 'Windows x64', 'Command line EXE'],
   [/\.deb$/, 'Linux x64', 'DEB'],
   [/\.AppImage$/, 'Linux x64', 'AppImage'],
+  [/cli-linux-x64$/, 'Linux x64', 'Command line binary'],
   [/macos-arm64\.dmg$/, 'macOS Apple Silicon', 'DMG'],
+  [/cli-macos-arm64$/, 'macOS Apple Silicon', 'Command line binary'],
   [/macos-x64\.dmg$/, 'macOS Intel', 'DMG'],
+  [/cli-macos-x64$/, 'macOS Intel', 'Command line binary'],
 ];
 const rows = packages.flatMap(([pattern, platform, label]) => assets
   .filter(asset => pattern.test(asset.name))
@@ -52,7 +55,7 @@ const body = [
   '## Installation notes',
   '',
   '- **Windows:** choose the installer EXE for a regular installation, MSI for deployment, or portable EXE to run without installing. The portable EXE requires WebView2.',
-  '- **Linux:** choose DEB for Debian/Ubuntu or AppImage for a portable package. Mark the AppImage executable before launching it.',
+  '- **Linux:** choose DEB for Debian/Ubuntu or AppImage for a portable package. Mark the AppImage or standalone CLI binary executable before running it; the standalone CLI currently links against the same GTK/WebKitGTK runtime libraries as the desktop package.',
   '- **macOS:** choose the DMG for your processor. Packages are not notarized; macOS may require approval in Privacy & Security.',
   '- Settings and account cache are stored in `~/.codex`. Windows interactive uninstallers offer optional removal of Switcher data; Codex `auth.json` and backups are kept.',
   '',

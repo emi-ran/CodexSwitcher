@@ -9,11 +9,16 @@ Codex Switcher, 9Router üzerindeki Codex hesaplarını eşitler, kullanım limi
 Betikler ve yapay zekâ ajanları için komut satırı `codexswitcher-cli`dir ve uygulamanın yanına kurulur. `codexswitcher.exe` uygulamadır: çift tıklayarak açın. Taşınabilir indirmede komut satırı ayrı bir dosya olarak bulunur: `CodexSwitcher-<sürüm>-cli-x64.exe`. Tam başvuru için `codexswitcher-cli help` çalıştırın. İki dosya da PATH'e eklenmez; tam yoluyla çağırın.
 
 ```text
+codexswitcher-cli config [status] [--json]
+codexswitcher-cli config set [--url <url>] [--password-stdin] [--launch-desktop <true|false>] [--restart-cli <true|false>] [--json]
 codexswitcher-cli list [--plan <plan>] [--refresh] [--json]
 codexswitcher-cli current [--json]
 codexswitcher-cli reset <selector> [--yes] [--json]
 codexswitcher-cli switch <selector> [--no-daemon-restart | --restart] [--json]
 ```
+
+- `config [status]` değerleri yazdırmadan 9Router adresinin ve parolasının ayarlı olup olmadığını gösterir.
+- `config set` ayarları şifreli yapılandırma dosyasına kaydeder. Parola hiçbir zaman argüman olarak verilmez, yalnızca stdin üzerinden (`--password-stdin`) okunur. Belirtilmeyen alanlar mevcut kayıtlı değerlerini korur.
 
 - `list` önce kayıtlı 9Router bağlantısından eşitler (uygulamadaki eşitleme düğmesi gibi), sonra hesapları plan, son kullanma tarihi, kalan 5 saatlik ve haftalık kullanım, sıfırlanma zamanları ve alınma zamanıyla gösterir. `--plan` süzgeci eşitlemeden sonra uygulanır. `--refresh` hâlâ kabul edilir ve etkisi yoktur.
 - `current` aynı şekilde eşitler, ardından `auth.json` ile eşleşen önbellekteki hesabı gösterir.
@@ -30,7 +35,7 @@ codexswitcher-cli switch <selector> [--no-daemon-restart | --restart] [--json]
 
 Notlar:
 
-- Ayarlara ve 9Router parolasına komut satırından erişilemez; hiçbir token, API anahtarı veya yönlendirici adresi yazdırılmaz.
+- Komut satırı hiçbir zaman token, API anahtarı, yönlendirici adresi veya parola yazdırmaz. Parola argüman olarak alınmaz; `--password-stdin` veya `ROUTER_PASSWORD` kullanın.
 - Kayıtlı ayar dosyası yalnızca gözle okumaya karşı korunur. Aynı kullanıcı altında çalışan başka bir program bu dosyayı yine okuyabilir.
 - Çıkış kodları: 0 başarı (eşitleme başarısız olsa da kayıtlı değerler varsa), 1 işlem başarısız (örneğin kayıtlı hesap yokken eşitleme başarısızsa), 2 hatalı kullanım. `--json` ile standart çıktıda tek bir JSON nesnesi çıkar (`{"ok":true,...}` veya `{"ok":false,"error":"..."}`).
 - `codexswitcher-cli` bir konsol programıdır: kabuk onu bekler, çıktı sırayla görünür ve `$LASTEXITCODE` çıkış kodunu tutar. Sıfırlama onayı dışında Enter'a basmak veya `| Out-String` kullanmak gerekmez.
@@ -55,9 +60,9 @@ npm run build
 
 | Platform | Paketler |
 | --- | --- |
-| Windows x64 | Portable uygulama `.exe`, NSIS kurulum `.exe`, MSI kurulum |
-| Linux x64 | `.deb`, `.AppImage` |
-| macOS ARM64 / x64 | Her mimari için `.dmg` |
+| Windows x64 | Portable uygulama `.exe`, bağımsız CLI `.exe`, NSIS kurulum `.exe`, MSI kurulum |
+| Linux x64 | `.deb`, `.AppImage`, bağımsız CLI ikilisi |
+| macOS ARM64 / x64 | Her mimari için `.dmg` ve bağımsız CLI ikilisi |
 
 Windows portable dosyası sistemdeki WebView2 çalışma zamanını kullanır. macOS paketleri geçici imzayla hazırlanır; Apple Developer sertifikası olmadan indirilen uygulamaya Gizlilik ve Güvenlik ayarlarından izin vermek gerekebilir. Linux/macOS davranışı, yalnızca Windows üzerinde yapılan yerel kontrollerle doğrulanamaz.
 
@@ -66,7 +71,7 @@ Windows portable dosyası sistemdeki WebView2 çalışma zamanını kullanır. m
 Release başlığı, indirme bağlantıları ve paket boyutları CI tarafından oluşturulur. Sürüme özel yenilikler için tag oluşturmadan önce `.github/release-notes/v<version>.md` eklenebilir; GitHub'ın otomatik changelog'u açıklamanın sonuna eklenir.
 
 - Ayarlar ve hesap önbelleği: `~/.codex/switcher_config.dat`, `~/.codex/switcher_accounts.dat` (AES-256-GCM).
-- Etkin oturum: `~/.codex/auth.json`. Hesap değişmeden önce `~/.codex/backups/` altına zaman damgalı yedek alınır. `auth.json` güncellenmeden önce çalışan ChatGPT masaüstü süreçleri kapatılır ve tamamen kapandığı doğrulanır; süreçler zaten kapalıysa veya kapanma sırasında sonlandıysa hesap geçişi hatalı durdurma uyarısı vermeden güvenle tamamlanır.
+- Etkin oturum: `CODEX_HOME` içindeki `auth.json`, yoksa Omarchy'de (Linux) seçilen hesap, yoksa `~/.codex`. Hesap değişmeden önce aynı klasörün `backups/` altına zaman damgalı yedek alınır. `sudo` ile başlatılan Codex başka bir kullanıcının klasörünü okur ve değiştirilmez. Linux ve macOS'ta açık CLI oturumlarını elle yeniden başlatın. `auth.json` güncellenmeden önce çalışan ChatGPT masaüstü süreçleri kapatılır ve tamamen kapandığı doğrulanır; süreçler zaten kapalıysa veya kapanma sırasında sonlandıysa hesap geçişi hatalı durdurma uyarısı vermeden güvenle tamamlanır.
 - Eski Windows `.dat` dosyaları aynı kullanıcı profili ve bilgisayarda Tauri uygulaması tarafından okunur. Şifreleme anahtarı kullanıcıya ve bilgisayara bağlıdır; `.dat` dosyalarını başka bilgisayara kopyalamak geçiş yöntemi değildir.
 - OAuth tokenları Rust arka uçta kalır. Arayüze token içermeyen hesap ve kota bilgileri gönderilir. Eski sürümün tarayıcı depolamasındaki token içeren önbellek açılışta silinir.
 - Ayarlarda oturum açınca otomatik başlatma ve hesap değişiminden sonra masaüstü uygulamasını açma seçeneği vardır. İkinci seçenek kapalıysa yalnızca hesap dosyası güncellenir.

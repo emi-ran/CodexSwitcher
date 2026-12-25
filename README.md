@@ -9,11 +9,16 @@ Codex Switcher syncs Codex accounts from 9Router, shows usage limits, and switch
 The command line for scripts and AI agents is `codexswitcher-cli`, installed next to the app. `codexswitcher.exe` is the app: double-click it. The portable download has the command line as a separate file, `CodexSwitcher-<version>-cli-x64.exe`. Run `codexswitcher-cli help` for the full reference. Neither file is added to PATH; call it by its full path.
 
 ```text
+codexswitcher-cli config [status] [--json]
+codexswitcher-cli config set [--url <url>] [--password-stdin] [--launch-desktop <true|false>] [--restart-cli <true|false>] [--json]
 codexswitcher-cli list [--plan <plan>] [--refresh] [--json]
 codexswitcher-cli current [--json]
 codexswitcher-cli reset <selector> [--yes] [--json]
 codexswitcher-cli switch <selector> [--no-daemon-restart | --restart] [--json]
 ```
+
+- `config [status]` reports whether the 9Router URL and password are set, without printing either value.
+- `config set` writes settings to the encrypted config file. Passwords are read only from stdin (`--password-stdin`), never as command-line arguments. Omitted options keep their saved values.
 
 - `list` first syncs from the saved 9Router connection, like the app's sync button, then shows accounts with plan, expiry, remaining 5-hour and weekly usage, reset times and fetch time. `--plan` applies after the sync. `--refresh` is still accepted and has no effect.
 - `current` syncs the same way, then shows the cached account that matches `auth.json`.
@@ -30,7 +35,7 @@ codexswitcher-cli switch <selector> [--no-daemon-restart | --restart] [--json]
 
 Notes:
 
-- Settings and the 9Router password cannot be read or changed from the command line, and no token, API key or router URL is printed.
+- No token, API key, router URL or password is ever printed by the command line. Passwords cannot be passed as arguments; use `--password-stdin` or `ROUTER_PASSWORD`.
 - The saved settings file is only protected against casual reading. Another program running as the same user can still read it.
 - Exit codes: 0 success (also with saved values after a failed sync), 1 the operation failed (for example a failed sync with no saved accounts), 2 bad usage. With `--json` stdout holds one JSON object (`{"ok":true,...}` or `{"ok":false,"error":"..."}`).
 - `codexswitcher-cli` is a console program: the shell waits for it, output appears in order, and `$LASTEXITCODE` holds the exit code. Except for the reset prompt, no Enter press or `| Out-String` is needed.
@@ -55,9 +60,9 @@ The [release workflow](.github/workflows/release.yml) builds Windows x64, Linux 
 
 | Platform | Packages |
 | --- | --- |
-| Windows x64 | portable executable, NSIS setup `.exe`, MSI installer |
-| Linux x64 | `.deb`, `.AppImage` |
-| macOS ARM64 / x64 | `.dmg` per architecture |
+| Windows x64 | portable executable, standalone CLI `.exe`, NSIS setup `.exe`, MSI installer |
+| Linux x64 | `.deb`, `.AppImage`, standalone CLI binary |
+| macOS ARM64 / x64 | `.dmg` and standalone CLI binary per architecture |
 
 The portable Windows executable uses the installed WebView2 runtime. macOS packages use ad hoc signing; distribution without an Apple Developer certificate can still require approval in macOS Privacy & Security settings. CI packaging on Linux and macOS requires a run on those systems; local Windows checks cannot verify their behavior.
 
